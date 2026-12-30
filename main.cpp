@@ -851,3 +851,223 @@ struct C3 {
     }
 };
 static C3 c3;
+
+
+
+#include <oaidl.h>
+
+using CoInFn = HRESULT (WINAPI*)(LPVOID, DWORD);
+using CoUnFn = void (WINAPI*)();
+using CoCrFn = HRESULT (WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
+using SysAlFn = BSTR (WINAPI*)(const OLECHAR*);
+using VarInFn = void (WINAPI*)(VARIANT*);
+using VarClFn = HRESULT (WINAPI*)(VARIANT*);
+
+static const GUID kSpv = {0x96749377, 0x3391, 0x11D2, {0x9E, 0xE3, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96}};
+static const GUID kDisp = {0x00020400, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const GUID kNull = {0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}};
+
+struct Ole {
+    CoInFn coIn = 0; CoUnFn coUn = 0; CoCrFn coCr = 0;
+    SysAlFn sAl = 0; VarInFn vIn = 0; VarClFn vCl = 0;
+    bool ok = false;
+
+    void load() {
+        if (ok) return;
+        HMODULE m1 = LoadLibraryA("ole32.dll"), m2 = LoadLibraryA("oleaut32.dll");
+        if (!m1 || !m2) return;
+        coIn = (CoInFn)(ULONG_PTR)GetProcAddress(m1, "CoInitializeEx");
+        coUn = (CoUnFn)(ULONG_PTR)GetProcAddress(m1, "CoUninitialize");
+        coCr = (CoCrFn)(ULONG_PTR)GetProcAddress(m1, "CoCreateInstance");
+        sAl = (SysAlFn)(ULONG_PTR)GetProcAddress(m2, "SysAllocString");
+        vIn = (VarInFn)(ULONG_PTR)GetProcAddress(m2, "VariantInit");
+        vCl = (VarClFn)(ULONG_PTR)GetProcAddress(m2, "VariantClear");
+        ok = coIn && coUn && coCr && sAl && vIn && vCl;
+    }
+
+    static std::wstring toW(const std::string& s) {
+        int n = s.empty() ? 0 : MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), 0, 0);
+        std::wstring w((size_t)std::max(0, n), 0);
+        if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+        return w;
+    }
+
+    static std::string toA(const wchar_t* s) {
+        int n = (s && *s) ? WideCharToMultiByte(CP_UTF8, 0, s, -1, 0, 0, 0, 0) : 0;
+        if (n <= 1) return "";
+        std::string r((size_t)(n - 1), 0);
+        WideCharToMultiByte(CP_UTF8, 0, s, -1, &r[0], n, 0, 0);
+        return r;
+    }
+
+    static bool idOf(IDispatch* d, const wchar_t* nm, DISPID& id) {
+        LPOLESTR p = const_cast<LPOLESTR>(nm);
+        return d && SUCCEEDED(d->GetIDsOfNames(kNull, &p, 1, 0x0400, &id));
+    }
+
+    bool putI4(IDispatch* d, const wchar_t* nm, long val) {
+        DISPID id = 0, pid = -3;
+        if (!idOf(d, nm, id)) return false;
+        VARIANT v; vIn(&v); v.vt = VT_I4; v.lVal = val;
+        DISPPARAMS dp{&v, &pid, 1, 1};
+        return SUCCEEDED(d->Invoke(id, kNull, 0x0400, DISPATCH_PROPERTYPUT, &dp, 0, 0, 0));
+    }
+
+    bool putRef(IDispatch* d, const wchar_t* nm, IDispatch* val) {
+        DISPID id = 0, pid = -3;
+        if (!idOf(d, nm, id)) return false;
+        VARIANT v; vIn(&v); v.vt = VT_DISPATCH; v.pdispVal = val;
+        DISPPARAMS dp{&v, &pid, 1, 1};
+        return SUCCEEDED(d->Invoke(id, kNull, 0x0400, DISPATCH_PROPERTYPUTREF, &dp, 0, 0, 0));
+    }
+
+    bool call(IDispatch* d, const wchar_t* nm, WORD fl, VARIANT* a, UINT n, VARIANT* res) {
+        DISPID id = 0;
+        if (!idOf(d, nm, id)) return false;
+        DISPPARAMS dp{a, 0, n, 0};
+        return SUCCEEDED(d->Invoke(id, kNull, 0x0400, fl, &dp, res, 0, 0));
+    }
+};
+static Ole ole;
+
+struct Vox {
+    IDispatch* sp = 0;
+    bool com = false, on = true, skip = false;
+    std::vector<std::string> nms;
+    std::string lastTxt;
+
+    void scan() {
+        nms.clear();
+        VARIANT vs; ole.vIn(&vs);
+        if (sp && ole.call(sp, L"GetVoices", DISPATCH_METHOD, 0, 0, &vs) && vs.vt == VT_DISPATCH && vs.pdispVal) {
+            VARIANT cnt; ole.vIn(&cnt);
+            if (ole.call(vs.pdispVal, L"Count", DISPATCH_PROPERTYGET, 0, 0, &cnt) && cnt.vt == VT_I4) {
+                for (long i = 0; i < cnt.lVal; i++) {
+                    VARIANT ix, tk, ds; ole.vIn(&ix); ole.vIn(&tk); ole.vIn(&ds);
+                    ix.vt = VT_I4; ix.lVal = i;
+                    if (ole.call(vs.pdispVal, L"Item", DISPATCH_METHOD, &ix, 1, &tk) && tk.vt == VT_DISPATCH && tk.pdispVal) {
+                        if (ole.call(tk.pdispVal, L"GetDescription", DISPATCH_METHOD, 0, 0, &ds) && ds.vt == VT_BSTR) nms.push_back(Ole::toA(ds.bstrVal));
+                    }
+                    ole.vCl(&ds); ole.vCl(&tk);
+                }
+            }
+            ole.vCl(&cnt);
+        }
+        ole.vCl(&vs);
+    }
+
+    bool pick(int idx) {
+        if (!sp || idx < 0 || idx >= (int)nms.size()) return false;
+        VARIANT vs, ix, tk; ole.vIn(&vs); ole.vIn(&ix); ole.vIn(&tk);
+        bool ok = false;
+        if (ole.call(sp, L"GetVoices", DISPATCH_METHOD, 0, 0, &vs) && vs.vt == VT_DISPATCH && vs.pdispVal) {
+            ix.vt = VT_I4; ix.lVal = idx;
+            if (ole.call(vs.pdispVal, L"Item", DISPATCH_METHOD, &ix, 1, &tk) && tk.vt == VT_DISPATCH && tk.pdispVal) {
+                ok = ole.putRef(sp, L"Voice", tk.pdispVal);
+            }
+        }
+        ole.vCl(&tk); ole.vCl(&vs);
+        return ok;
+    }
+
+    void sync() {
+        if (!sp) return;
+        ole.putI4(sp, L"Rate", U::clampi(app.cfg.rate, -10, 10));
+        ole.putI4(sp, L"Volume", U::clampi(app.cfg.vol, 0, 100));
+    }
+
+    void init() {
+        ole.load();
+        if (!ole.ok) return;
+        com = SUCCEEDED(ole.coIn(0, 2));
+        void* p = 0;
+        if (SUCCEEDED(ole.coCr(kSpv, 0, 23, kDisp, &p)) && p) {
+            sp = (IDispatch*)p; sync(); scan();
+            app.log.add(1, "VOX", "sapi ready (" + std::to_string(nms.size()) + " voices)");
+        }
+    }
+
+    void stop() {
+        if (!sp) return;
+        VARIANT a[2]; ole.vIn(&a[0]); ole.vIn(&a[1]);
+        a[0].vt = VT_I4; a[0].lVal = 3;
+        a[1].vt = VT_BSTR; a[1].bstrVal = ole.sAl(L"");
+        ole.call(sp, L"Speak", DISPATCH_METHOD, a, 2, 0);
+        ole.vCl(&a[1]);
+    }
+
+    void speak(const std::string& txt, bool pg = true) {
+        if (skip) { skip = false; return; }
+        if (!sp || !on || txt.empty()) return;
+        lastTxt = txt; sync();
+        std::wstring ws = Ole::toW(txt);
+        VARIANT a[2]; ole.vIn(&a[0]); ole.vIn(&a[1]);
+        a[0].vt = VT_I4; a[0].lVal = pg ? 3 : 1;
+        a[1].vt = VT_BSTR; a[1].bstrVal = ole.sAl(ws.c_str());
+        ole.call(sp, L"Speak", DISPATCH_METHOD, a, 2, 0);
+        ole.vCl(&a[1]);
+    }
+
+    void close() {
+        if (sp) { stop(); sp->Release(); sp = 0; }
+        if (com && ole.coUn) { ole.coUn(); com = false; }
+    }
+};
+static Vox vox;
+
+static void regC4() {
+    app.reg("say", "speak text", [](const std::vector<std::string>& a, std::string& o) {
+        if (a.size() < 2) { o = "Usage: say <text>"; return false; }
+        for (size_t i = 1; i < a.size(); i++) { if (i > 1) o += " "; o += a[i]; }
+        return true;
+    });
+    app.reg("rate", "speed -5..5", [](const std::vector<std::string>& a, std::string& o) {
+        if (a.size() > 1) { app.cfg.rate = U::clampi(U::toInt(a[1], app.cfg.rate), -5, 5); vox.sync(); }
+        o = "Speech rate " + std::to_string(app.cfg.rate) + "."; return true;
+    });
+    app.reg("voice", "list/pick voice", [](const std::vector<std::string>& a, std::string& o) {
+        if (vox.nms.empty()) { o = "No voices."; return false; }
+        if (a.size() < 2) {
+            o = "Voices: ";
+            for (size_t i = 0; i < vox.nms.size(); i++) { if (i) o += " | "; o += std::to_string(i) + ":" + vox.nms[i]; }
+            return true;
+        }
+        int i = U::toInt(a[1], -1);
+        if (vox.pick(i)) { o = "Voice: " + vox.nms[(size_t)i]; return true; }
+        o = "Bad voice index."; return false;
+    });
+    app.reg("quiet", "stop speech", [](const std::vector<std::string>&, std::string& o) { vox.stop(); vox.skip = true; o = "Silenced."; return true; });
+    app.reg("repeat", "repeat last", [](const std::vector<std::string>&, std::string& o) { o = vox.lastTxt.empty() ? "Nothing to repeat." : vox.lastTxt; return true; });
+    app.reg("speech", "toggle voice", [](const std::vector<std::string>& a, std::string& o) {
+        vox.on = a.size() > 1 ? (U::low(a[1]) != "off" && a[1] != "0") : !vox.on;
+        if (!vox.on) vox.stop();
+        o = vox.on ? "Voice enabled." : "Voice disabled."; return true;
+    });
+}
+
+struct C4 {
+    C4() {
+        app.onIn.push_back([](HWND) { vox.init(); app.spk = [](const std::string& m) { vox.speak(m, true); }; regC4(); });
+        app.onEx.push_back([](HWND) { app.spk = 0; vox.close(); });
+        app.onDr.push_back([](HDC d, const RECT& r) {
+            char b[24]; std::snprintf(b, sizeof(b), "VOX:%s R%d", vox.on ? "ON" : "OFF", app.cfg.rate);
+            txtR(d, r.right - 114, 9, 102, 20, b, app.f2, vox.on ? app.pal().ok : app.pal().dim);
+        });
+        app.onEv.push_back([](const std::string& e, const std::string&) {
+            if (e == "boot") vox.speak("Jarvis online. Ready for commands.", true);
+            else if (e == "wake") vox.speak("At your service.", true);
+            else if (e == "sleep") vox.speak("Standing by.", true);
+        });
+        app.onMs.insert(app.onMs.begin(), [](HWND w, UINT m, WPARAM a, LPARAM, LRESULT* o) -> bool {
+            if (m == WM_KEYDOWN) {
+                if (a == VK_F4 || ((GetKeyState(VK_CONTROL) & 0x8000) && a == 'X')) {
+                    vox.stop(); app.log.add(0, "VOX", "silenced"); InvalidateRect(w, 0, 0); *o = 0; return true;
+                }
+                if (a == VK_F5 && !vox.lastTxt.empty()) { vox.speak(vox.lastTxt, true); *o = 0; return true; }
+            }
+            return false;
+        });
+    }
+};
+static C4 c4;
+
