@@ -1071,3 +1071,189 @@ struct C4 {
 };
 static C4 c4;
 
+
+
+struct Blnd {
+    bool menu = false;
+    int idx = 0, ech = 1;
+    std::vector<std::string> it;
+
+    void init() {
+        it = {
+            "System Status", "Memory Budget Check", "Current Time",
+            "Repeat Last Line", "Volume Up", "Volume Down",
+            "Speech Faster", "Speech Slower", "Toggle Key Echo",
+            "Audio Guide", "Sleep to Tray", "Exit Jarvis"
+        };
+        ech = app.cfg.audioOnly ? 1 : 0;
+    }
+
+    static std::string nowTxt() {
+        static const char* dn[7] = {"Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"};
+        static const char* mn[12] = {"January","February","March","April","May","June","July","August","September","October","November","December"};
+        SYSTEMTIME t{}; GetLocalTime(&t);
+        int h = t.wHour % 12; if (h == 0) h = 12;
+        char b[112];
+        std::snprintf(b, sizeof(b), "It is %d:%02u %s, %s, %s %u.",
+            h, t.wMinute, t.wHour >= 12 ? "PM" : "AM", dn[t.wDayOfWeek % 7], mn[(t.wMonth + 11) % 12], t.wDay);
+        return b;
+    }
+
+    static std::string guide() {
+        return "F1 toggles audio menu. Up and Down browse, Enter selects. F2 cycles key echo. F3 reads input. F4 stops speech. F5 repeats. F6 gives status. Control Space wakes Jarvis. Control Q quits.";
+    }
+
+    void navTone(int d) {
+        Pt p; double f = 460.0 + (double)idx * 28.0;
+        p.ns.push_back({f, f + (d > 0 ? 45.0 : -45.0), 40, 0, 0.28, 0});
+        snd.push(p);
+    }
+
+    void sayIt() {
+        std::string s = "Item " + std::to_string(idx + 1) + " of " + std::to_string(it.size()) + ". " + it[(size_t)idx];
+        bar.ban = "[MENU " + std::to_string(idx + 1) + "/" + std::to_string(it.size()) + "] " + it[(size_t)idx];
+        bar.blv = 0; vox.speak(s, true);
+    }
+
+    void tog(HWND w) {
+        menu = !menu;
+        if (menu) {
+            Cue::play("ping");
+            bar.ban = "[MENU] " + it[(size_t)idx]; bar.blv = 1;
+            vox.speak("Audio menu. Arrows browse, Enter selects. Item " + std::to_string(idx + 1) + ". " + it[(size_t)idx], true);
+        } else {
+            Cue::play("tab");
+            bar.ban = "Command prompt."; bar.blv = 0;
+            vox.speak("Command prompt.", true);
+        }
+        InvalidateRect(w, 0, 0);
+    }
+
+    void step(HWND w, int d) {
+        int n = (int)it.size();
+        idx = (idx + d + n) % n;
+        navTone(d); sayIt(); InvalidateRect(w, 0, 0);
+    }
+
+    void exec(HWND w) {
+        std::string o;
+        if (idx == 0) { app.run("status", o); app.say(o, 1, "AO"); }
+        else if (idx == 1) { app.run("ram", o); app.say(o, 1, "AO"); }
+        else if (idx == 2) { o = nowTxt(); app.say(o, 1, "AO"); }
+        else if (idx == 3) { o = vox.lastTxt.empty() ? "Nothing yet." : vox.lastTxt; vox.speak(o, true); }
+        else if (idx == 4 || idx == 5) {
+            app.cfg.vol = U::clampi(app.cfg.vol + (idx == 4 ? 10 : -10), 0, 100);
+            app.cfg.sfx = app.cfg.vol > 0; vox.sync(); Cue::play("ping");
+            o = "Volume " + std::to_string(app.cfg.vol) + " percent."; app.say(o, 1, "AO");
+        } else if (idx == 6 || idx == 7) {
+            app.cfg.rate = U::clampi(app.cfg.rate + (idx == 6 ? 1 : -1), -5, 5);
+            vox.sync(); o = "Speech rate " + std::to_string(app.cfg.rate) + "."; app.say(o, 1, "AO");
+        } else if (idx == 8) {
+            ech = (ech + 1) % 3;
+            const char* lb[3] = {"Key echo off.", "Word echo on.", "Char echo on."};
+            o = lb[ech]; app.say(o, 1, "AO");
+        } else if (idx == 9) { o = guide(); app.say(o, 0, "AO"); }
+        else if (idx == 10) { menu = false; slpW(w); return; }
+        else if (idx == 11) { menu = false; vox.speak("Goodbye.", true); PostMessageA(w, WM_USER + 13, 0, 0); return; }
+        if (!o.empty()) { bar.ban = o; bar.blv = 1; }
+        Cue::play("ok"); InvalidateRect(w, 0, 0);
+    }
+
+    void orient() {
+        app.stat.sample(); char b[160];
+        std::snprintf(b, sizeof(b), "Jarvis %s. RAM %.1f of 25 MB. %s Press F1 for audio menu.",
+            app.st.c_str(), app.stat.ramMb, menu ? "Menu open." : "Prompt ready.");
+        bar.ban = b; bar.blv = 1; app.say(b, 0, "AO");
+    }
+
+    void echoCh(char c) {
+        if (ech == 0) return;
+        if (ech == 2 && c > 32 && c <= 126) { vox.speak(std::string(1, c), true); return; }
+        if (c == ' ' && !bar.buf.empty()) {
+            size_t e = bar.buf.size();
+            while (e > 0 && bar.buf[e - 1] == ' ') e--;
+            size_t s = e;
+            while (s > 0 && bar.buf[s - 1] != ' ') s--;
+            if (e > s) vox.speak(bar.buf.substr(s, e - s), true);
+        }
+    }
+};
+static Blnd blnd;
+
+static void regC5() {
+    app.reg("menu", "audio menu", [](const std::vector<std::string>&, std::string& o) {
+        if (app.gw) blnd.tog(app.gw);
+        o = blnd.menu ? "Audio menu open." : "Audio menu closed."; return true;
+    });
+    app.reg("guide", "audio shortcuts", [](const std::vector<std::string>&, std::string& o) { o = Blnd::guide(); return true; });
+    app.reg("time", "time and date", [](const std::vector<std::string>&, std::string& o) { o = Blnd::nowTxt(); return true; });
+    app.reg("echo", "off|word|char", [](const std::vector<std::string>& a, std::string& o) {
+        if (a.size() > 1) {
+            std::string v = U::low(a[1]);
+            blnd.ech = (v == "off" || v == "0") ? 0 : ((v == "char" || v == "2") ? 2 : 1);
+        } else blnd.ech = (blnd.ech + 1) % 3;
+        const char* lb[3] = {"Key echo off.", "Word echo on.", "Char echo on."};
+        o = lb[blnd.ech]; return true;
+    });
+    app.reg("read", "read buf or log", [](const std::vector<std::string>& a, std::string& o) {
+        if (a.size() > 1 && U::low(a[1]) == "log") {
+            if (app.log.rows.empty()) { o = "Log empty."; return true; }
+            int n = (int)app.log.rows.size(), st = std::max(0, n - 3);
+            for (int i = st; i < n; i++) { if (i > st) o += " "; o += app.log.rows[(size_t)i].tag + ": " + app.log.rows[(size_t)i].msg + "."; }
+            return true;
+        }
+        o = bar.buf.empty() ? "Input empty." : ("Input: " + bar.buf); return true;
+    });
+}
+
+struct C5 {
+    C5() {
+        app.onIn.push_back([](HWND) {
+            blnd.init(); regC5();
+            app.hnt = "F1:Menu F2:Echo F3:Read F4:Stop F5:Repeat F6:Status";
+            app.log.add(1, "AO", "audio-only mode ready");
+        });
+        app.onDr.push_back([](HDC d, const RECT& r) {
+            if (!blnd.menu) return;
+            const Pal& p = app.pal();
+            int y = r.bottom - 78;
+            fillR(d, 12, y, r.right - 24, 20, p.pan2);
+            std::string t = "MENU [" + std::to_string(blnd.idx + 1) + "/" + std::to_string(blnd.it.size()) + "] " + blnd.it[(size_t)blnd.idx];
+            txtR(d, 18, y, r.right - 36, 20, t, app.f2, p.pri);
+        });
+        app.onMs.insert(app.onMs.begin(), [](HWND w, UINT m, WPARAM a, LPARAM, LRESULT* o) -> bool {
+            if (m == WM_CHAR && a >= 32 && a <= 126) {
+                if (blnd.menu) { *o = 0; return true; }
+                blnd.echoCh((char)a); return false;
+            }
+            if (m == WM_KEYDOWN) {
+                if (a == VK_F1) { blnd.tog(w); *o = 0; return true; }
+                if (a == VK_F2) {
+                    blnd.ech = (blnd.ech + 1) % 3;
+                    const char* lb[3] = {"Key echo off.", "Word echo on.", "Char echo on."};
+                    bar.ban = lb[blnd.ech]; bar.blv = 1; app.say(lb[blnd.ech], 0, "AO");
+                    InvalidateRect(w, 0, 0); *o = 0; return true;
+                }
+                if (a == VK_F3) { vox.speak(bar.buf.empty() ? "Input empty." : ("Input: " + bar.buf), true); *o = 0; return true; }
+                if (a == VK_F6) { blnd.orient(); InvalidateRect(w, 0, 0); *o = 0; return true; }
+                if (blnd.menu) {
+                    if (a == VK_UP) { blnd.step(w, -1); *o = 0; return true; }
+                    if (a == VK_DOWN) { blnd.step(w, 1); *o = 0; return true; }
+                    if (a == VK_RETURN || a == VK_SPACE) { blnd.exec(w); *o = 0; return true; }
+                    if (a == VK_ESCAPE) { blnd.tog(w); *o = 0; return true; }
+                    *o = 0; return true;
+                }
+                if (blnd.ech > 0) {
+                    if (a == VK_BACK) {
+                        if (!bar.buf.empty()) vox.speak(bar.buf.back() == ' ' ? "space" : std::string(1, bar.buf.back()), true);
+                        else Cue::play("err");
+                    } else if (a == VK_TAB && !bar.gh.empty()) vox.speak(bar.buf + bar.gh, true);
+                }
+            }
+            return false;
+        });
+    }
+};
+static C5 c5;
+
+
