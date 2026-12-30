@@ -665,3 +665,189 @@ struct C2 {
     }
 };
 static C2 c2;
+
+
+
+#include <mmsystem.h>
+
+using WoO = MMRESULT (WINAPI*)(LPHWAVEOUT, UINT, LPCWAVEFORMATEX, DWORD_PTR, DWORD_PTR, DWORD);
+using WoP = MMRESULT (WINAPI*)(HWAVEOUT, LPWAVEHDR, UINT);
+using WoW = MMRESULT (WINAPI*)(HWAVEOUT, LPWAVEHDR, UINT);
+using WoU = MMRESULT (WINAPI*)(HWAVEOUT, LPWAVEHDR, UINT);
+using WoR = MMRESULT (WINAPI*)(HWAVEOUT);
+using WoC = MMRESULT (WINAPI*)(HWAVEOUT);
+
+struct Mm {
+    WoO op = 0; WoP pr = 0; WoW wr = 0; WoU un = 0; WoR rs = 0; WoC cl = 0;
+    bool ok = false;
+    void init() {
+        if (ok) return;
+        HMODULE m = LoadLibraryA("winmm.dll");
+        if (!m) return;
+        op = (WoO)(ULONG_PTR)GetProcAddress(m, "waveOutOpen");
+        pr = (WoP)(ULONG_PTR)GetProcAddress(m, "waveOutPrepareHeader");
+        wr = (WoW)(ULONG_PTR)GetProcAddress(m, "waveOutWrite");
+        un = (WoU)(ULONG_PTR)GetProcAddress(m, "waveOutUnprepareHeader");
+        rs = (WoR)(ULONG_PTR)GetProcAddress(m, "waveOutReset");
+        cl = (WoC)(ULONG_PTR)GetProcAddress(m, "waveOutClose");
+        ok = op && pr && wr && un && rs && cl;
+    }
+};
+static Mm mm;
+
+struct Nt { double f0, f1; int ms, off; double g; int wv; };
+struct Pt { std::vector<Nt> ns; int ech = 0; double emx = 0.0; bool urg = false; };
+
+struct Dsp {
+    static const int SR = 22050;
+    static double osc(int wv, double ph, uint32_t& rg) {
+        double p = ph - std::floor(ph);
+        if (wv == 1) return 1.0 - 4.0 * std::fabs(p - 0.5);
+        if (wv == 2) return p < 0.5 ? 0.8 : -0.8;
+        if (wv == 3) return 2.0 * p - 1.0;
+        if (wv == 4) { rg ^= rg << 13; rg ^= rg >> 17; rg ^= rg << 5; return (double)(rg & 0xFFFF) / 32767.5 - 1.0; }
+        double a = p * 2.0 * PI;
+        return std::sin(a) * 0.78 + std::sin(a * 2.0) * 0.16 + std::sin(a * 3.0) * 0.06;
+    }
+    static std::vector<int16_t> mix(const Pt& pt, double mv) {
+        int tot = 0;
+        for (auto& n : pt.ns) tot = std::max(tot, n.off + n.ms);
+        if (pt.ech > 0 && pt.emx > 0.01) tot += pt.ech * 2;
+        if (tot <= 0) return {};
+        int sz = std::min(SR * 4, SR * tot / 1000);
+        std::vector<float> b((size_t)sz, 0.0f);
+        uint32_t rg = 0x517CC1B7u;
+        for (auto& n : pt.ns) {
+            int st = SR * n.off / 1000, ln = SR * n.ms / 1000, fd = std::min(ln / 2, SR * 10 / 1000);
+            double ph = 0.0;
+            for (int i = 0; i < ln; i++) {
+                int k = st + i;
+                if (k < 0 || k >= sz) continue;
+                ph += (n.f0 + (n.f1 - n.f0) * (double)i / (double)std::max(1, ln - 1)) / (double)SR;
+                double e = (fd > 0 && i < fd) ? (double)i / fd : ((fd > 0 && i > ln - fd) ? (double)(ln - i) / fd : 1.0);
+                b[(size_t)k] += (float)(osc(n.wv, ph, rg) * e * n.g);
+            }
+        }
+        if (pt.ech > 0 && pt.emx > 0.01) {
+            int dl = SR * pt.ech / 1000;
+            for (int i = dl; i < sz; i++) b[(size_t)i] += b[(size_t)(i - dl)] * (float)pt.emx;
+        }
+        std::vector<int16_t> out((size_t)sz, 0);
+        double gn = U::clampd(mv, 0.0, 1.0);
+        for (int i = 0; i < sz; i++) {
+            out[(size_t)i] = (int16_t)U::clampi((int)std::round(std::tanh((double)b[(size_t)i] * 1.1) * gn * 30000.0), -32767, 32767);
+        }
+        return out;
+    }
+};
+
+struct Snd {
+    CRITICAL_SECTION cs{}; HANDLE ev = 0, th = 0;
+    std::deque<std::vector<int16_t>> q;
+    volatile LONG stp = 0, cnc = 0;
+    HWAVEOUT wo = 0; bool up = false;
+
+    static DWORD WINAPI run(LPVOID p) { ((Snd*)p)->loop(); return 0; }
+    void init() {
+        mm.init(); InitializeCriticalSection(&cs);
+        ev = CreateEventA(0, 0, 0, 0); stp = 0; cnc = 0; up = true;
+        th = CreateThread(0, 0, run, this, 0, 0);
+    }
+    void close() {
+        if (!up) return;
+        InterlockedExchange(&stp, 1); InterlockedExchange(&cnc, 1);
+        if (ev) SetEvent(ev);
+        if (th) { WaitForSingleObject(th, 900); CloseHandle(th); th = 0; }
+        if (ev) { CloseHandle(ev); ev = 0; }
+        DeleteCriticalSection(&cs); up = false;
+    }
+    void push(const Pt& pt) {
+        if (!up || !mm.ok || !app.cfg.sfx || app.cfg.vol <= 0) return;
+        auto pcm = Dsp::mix(pt, (double)app.cfg.vol / 100.0);
+        if (pcm.empty()) return;
+        EnterCriticalSection(&cs);
+        if (pt.urg) { q.clear(); InterlockedExchange(&cnc, 1); if (wo) mm.rs(wo); }
+        if (q.size() >= 6) q.pop_front();
+        q.push_back(std::move(pcm));
+        LeaveCriticalSection(&cs);
+        SetEvent(ev);
+    }
+    void play(const std::vector<int16_t>& pcm) {
+        WAVEFORMATEX wf{}; wf.wFormatTag = WAVE_FORMAT_PCM; wf.nChannels = 1;
+        wf.nSamplesPerSec = Dsp::SR; wf.wBitsPerSample = 16; wf.nBlockAlign = 2; wf.nAvgBytesPerSec = Dsp::SR * 2;
+        HWAVEOUT h = 0;
+        if (mm.op(&h, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) return;
+        EnterCriticalSection(&cs); wo = h; InterlockedExchange(&cnc, 0); LeaveCriticalSection(&cs);
+        WAVEHDR wh{}; wh.lpData = (LPSTR)pcm.data(); wh.dwBufferLength = (DWORD)(pcm.size() * 2);
+        mm.pr(h, &wh, sizeof(wh)); mm.wr(h, &wh, sizeof(wh));
+        while ((wh.dwFlags & WHDR_DONE) == 0 && !stp && !cnc) Sleep(12);
+        if (stp || cnc) mm.rs(h);
+        mm.un(h, &wh, sizeof(wh)); mm.cl(h);
+        EnterCriticalSection(&cs); wo = 0; LeaveCriticalSection(&cs);
+    }
+    void loop() {
+        while (!stp) {
+            std::vector<int16_t> pcm;
+            EnterCriticalSection(&cs);
+            if (!q.empty()) { pcm = std::move(q.front()); q.pop_front(); }
+            LeaveCriticalSection(&cs);
+            if (!pcm.empty()) play(pcm); else WaitForSingleObject(ev, 250);
+        }
+    }
+};
+static Snd snd;
+
+struct Cue {
+    static bool play(const std::string& nm) {
+        Pt p;
+        if (nm == "boot") { p.ns = {{440,440,85,0,0.4,0},{554,554,85,70,0.42,0},{659,659,95,140,0.45,0},{880,900,170,220,0.5,0}}; p.ech = 80; p.emx = 0.25; }
+        else if (nm == "wake") { p.ns = {{540,760,80,0,0.45,0},{880,1046,125,65,0.48,0}}; p.ech = 60; p.emx = 0.2; p.urg = true; }
+        else if (nm == "sleep") { p.ns = {{760,580,80,0,0.38,1},{520,320,145,65,0.4,0}}; p.urg = true; }
+        else if (nm == "ok") { p.ns = {{660,660,60,0,0.4,0},{990,990,100,50,0.45,0}}; }
+        else if (nm == "err") { p.ns = {{230,185,105,0,0.48,3},{175,135,140,120,0.5,3}}; p.urg = true; }
+        else if (nm == "alarm") { for (int k = 0; k < 3; k++) p.ns.push_back({880,1160,110,k*185,0.52,2}); p.urg = true; }
+        else if (nm == "ping") { p.ns = {{1320,1300,90,0,0.38,0}}; p.ech = 95; p.emx = 0.3; }
+        else if (nm == "key") { p.ns = {{1380,880,14,0,0.14,4},{940,720,15,0,0.12,0}}; }
+        else if (nm == "tab") { p.ns = {{760,1060,42,0,0.28,0}}; }
+        else return false;
+        snd.push(p); return true;
+    }
+};
+
+static void regC3() {
+    app.reg("sfx", "play cue", [](const std::vector<std::string>& a, std::string& o) {
+        if (a.size() < 2) { o = "Cues: boot, wake, sleep, ok, err, alarm, ping, key, tab"; return true; }
+        std::string n = U::low(a[1]);
+        if (Cue::play(n)) { o = "SFX: " + n; return true; }
+        o = "Unknown cue: " + n; return false;
+    });
+    app.reg("vol", "volume 0-100", [](const std::vector<std::string>& a, std::string& o) {
+        if (a.size() > 1) { app.cfg.vol = U::clampi(U::toInt(a[1], app.cfg.vol), 0, 100); app.cfg.sfx = app.cfg.vol > 0; }
+        Cue::play("ping"); o = "Volume " + std::to_string(app.cfg.vol) + " percent."; return true;
+    });
+    app.reg("mute", "mute sfx", [](const std::vector<std::string>&, std::string& o) { app.cfg.sfx = 0; o = "SFX muted."; return true; });
+    app.reg("unmute", "unmute sfx", [](const std::vector<std::string>&, std::string& o) { app.cfg.sfx = 1; Cue::play("ok"); o = "SFX on."; return true; });
+    app.reg("ticks", "toggle clicks", [](const std::vector<std::string>&, std::string& o) { app.cfg.ticks = !app.cfg.ticks; o = app.cfg.ticks ? "Ticks on." : "Ticks off."; return true; });
+    app.reg("tone", "tone <hz> [ms]", [](const std::vector<std::string>& a, std::string& o) {
+        double hz = a.size() > 1 ? U::clampd(U::toDbl(a[1], 440), 60, 4000) : 440;
+        int ms = a.size() > 2 ? U::clampi(U::toInt(a[2], 220), 30, 2500) : 220;
+        Pt pt; pt.ns.push_back({hz, hz, ms, 0, 0.48, 0}); snd.push(pt);
+        char b[48]; std::snprintf(b, sizeof(b), "Tone %.0f Hz %d ms.", hz, ms); o = b; return true;
+    });
+}
+
+struct C3 {
+    C3() {
+        app.onIn.push_back([](HWND) { snd.init(); regC3(); app.log.add(1, "SFX", "dsp audio online"); });
+        app.onEx.push_back([](HWND) { snd.close(); });
+        app.onDr.push_back([](HDC d, const RECT& r) {
+            char b[24]; std::snprintf(b, sizeof(b), "SFX:%s %d%%", app.cfg.sfx ? "ON" : "OFF", app.cfg.vol);
+            txtR(d, r.right - 224, 9, 102, 20, b, app.f2, app.cfg.sfx ? app.pal().pri : app.pal().dim);
+        });
+        app.onEv.push_back([](const std::string& e, const std::string&) {
+            if (e == "key") { if (app.cfg.ticks) Cue::play("key"); return; }
+            Cue::play(e);
+        });
+    }
+};
+static C3 c3;
