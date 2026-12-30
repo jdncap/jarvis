@@ -501,3 +501,167 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int sh) {
 }
 
 
+
+#include <shellapi.h>
+
+using Nfn = BOOL (WINAPI*)(DWORD, PNOTIFYICONDATAA);
+
+struct Tr {
+    static const UINT WM_T = WM_USER + 11, ID_SH = 2001, ID_TH = 2002, ID_EX = 2003;
+    static const int HK_W = 101;
+    Nfn fn = 0;
+    NOTIFYICONDATAA nid{};
+    bool on = false;
+
+    void init(HWND w) {
+        HMODULE m = LoadLibraryA("shell32.dll");
+        if (m) fn = (Nfn)(ULONG_PTR)GetProcAddress(m, "Shell_NotifyIconA");
+        nid.cbSize = sizeof(nid); nid.hWnd = w; nid.uID = 1;
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_T;
+        nid.hIcon = LoadIcon(0, IDI_APPLICATION);
+        lstrcpynA(nid.szTip, "Jarvis", sizeof(nid.szTip));
+        if (fn) { fn(NIM_ADD, &nid); on = true; }
+        if (RegisterHotKey(w, HK_W, MOD_CONTROL, VK_SPACE)) app.hk = "Ctrl+Space";
+        else if (RegisterHotKey(w, HK_W, MOD_CONTROL | MOD_SHIFT, VK_SPACE)) app.hk = "Ctrl+Shift+Space";
+        app.log.add(1, "TRAY", "ready " + app.hk);
+    }
+
+    void tip() {
+        if (!on || !fn) return;
+        nid.uFlags = NIF_TIP;
+        char b[64]; std::snprintf(b, sizeof(b), "Jarvis %.1f MB", app.stat.ramMb);
+        lstrcpynA(nid.szTip, b, sizeof(nid.szTip));
+        fn(NIM_MODIFY, &nid);
+    }
+
+    void pop(HWND w) {
+        POINT p{}; GetCursorPos(&p);
+        HMENU m = CreatePopupMenu();
+        AppendMenuA(m, MF_STRING, ID_SH, IsWindowVisible(w) ? "Hide" : "Wake");
+        AppendMenuA(m, MF_STRING, ID_TH, "Theme");
+        AppendMenuA(m, MF_STRING, ID_EX, "Exit");
+        SetForegroundWindow(w);
+        TrackPopupMenu(m, TPM_BOTTOMALIGN | TPM_LEFTALIGN, p.x, p.y, 0, w, 0);
+        PostMessageA(w, WM_NULL, 0, 0);
+        DestroyMenu(m);
+    }
+
+    void end(HWND w) {
+        UnregisterHotKey(w, HK_W);
+        if (on && fn) { fn(NIM_DELETE, &nid); on = false; }
+    }
+};
+static Tr tr;
+
+static void slpW(HWND w) {
+    if (!IsWindowVisible(w)) return;
+    app.awk = false; app.st = "SLEEP"; ShowWindow(w, SW_HIDE); tr.tip(); app.emit("sleep");
+}
+
+static void wkW(HWND w) {
+    app.awk = true; app.st = "AWAKE";
+    ShowWindow(w, SW_SHOW); ShowWindow(w, SW_RESTORE); SetForegroundWindow(w);
+    tr.tip(); InvalidateRect(w, 0, 0); app.emit("wake");
+}
+
+static void togW(HWND w) { if (IsWindowVisible(w)) slpW(w); else wkW(w); }
+
+struct Bar {
+    std::string buf, gh, ban = "Type 'help' + Enter";
+    int blv = 0, hp = -1;
+    std::vector<std::string> hi;
+
+    void sug() {
+        gh.clear();
+        if (buf.empty() || buf.find(' ') != std::string::npos) return;
+        std::string lb = U::low(buf);
+        for (auto& c : app.cmds) if (U::starts(c.nm, lb) && c.nm.size() > lb.size()) { gh = c.nm.substr(lb.size()); return; }
+    }
+
+    void go() {
+        std::string ln = U::trim(buf);
+        buf.clear(); gh.clear(); hp = -1;
+        if (ln.empty()) return;
+        hi.push_back(ln); app.log.add(0, "CMD", "> " + ln);
+        std::string o; bool ok = app.run(ln, o);
+        if (o.empty()) o = ok ? "Done." : "Failed.";
+        ban = o; blv = ok ? 1 : 3; app.say(o, blv, "JRV"); app.emit(ok ? "ok" : "err", ln);
+    }
+
+    void draw(HDC d, const RECT& rc) {
+        const Pal& p = app.pal();
+        int y = rc.bottom - 54;
+        fillR(d, 0, y, rc.right, 54, p.pan);
+        txtR(d, 12, y + 2, rc.right - 24, 18, ban, app.f2, blv == 1 ? p.ok : (blv == 3 ? p.bad : p.txt));
+        fillR(d, 12, y + 23, rc.right - 24, 24, p.bg);
+        txtR(d, 18, y + 25, rc.right - 36, 20, "> " + buf + (gh.empty() ? "" : " [" + gh + "]"), app.f2, p.pri);
+    }
+};
+static Bar bar;
+
+static void regC2() {
+    app.reg("help", "list cmds", [](const std::vector<std::string>&, std::string& o) {
+        o = "Cmds: "; for (size_t i = 0; i < app.cmds.size(); i++) { if (i) o += ", "; o += app.cmds[i].nm; } return true;
+    });
+    app.reg("ram", "ram check", [](const std::vector<std::string>&, std::string& o) {
+        app.stat.sample(); char b[64]; std::snprintf(b, sizeof(b), "RAM %.2f / 25 MB.", app.stat.ramMb); o = b; return true;
+    });
+    app.reg("status", "sys info", [](const std::vector<std::string>&, std::string& o) {
+        app.stat.sample(); char b[96]; std::snprintf(b, sizeof(b), "%s RAM %.2f MB CPU %.1f%%.", app.st.c_str(), app.stat.ramMb, app.stat.cpuPct); o = b; return true;
+    });
+    app.reg("theme", "next theme", [](const std::vector<std::string>& a, std::string& o) {
+        app.cfg.theme = a.size() > 1 ? U::clampi(U::toInt(a[1], 0), 0, 3) : (app.cfg.theme + 1) % 4;
+        o = std::string("Theme: ") + app.pal().name; return true;
+    });
+    app.reg("clear", "clear log", [](const std::vector<std::string>&, std::string& o) { app.log.clear(); o = "Cleared."; return true; });
+    app.reg("sleep", "hide app", [](const std::vector<std::string>&, std::string& o) { o = "Standby."; if (app.gw) PostMessageA(app.gw, WM_USER + 12, 0, 0); return true; });
+    app.reg("quit", "exit app", [](const std::vector<std::string>&, std::string& o) { o = "Goodbye."; if (app.gw) PostMessageA(app.gw, WM_USER + 13, 0, 0); return true; });
+}
+
+struct C2 {
+    C2() {
+        app.onIn.push_back([](HWND w) { app.foot = 56; app.st = "AWAKE"; tr.init(w); regC2(); });
+        app.onEx.push_back([](HWND w) { tr.end(w); });
+        app.onTk.push_back([](HWND) { tr.tip(); });
+        app.onDr.push_back([](HDC d, const RECT& r) { bar.draw(d, r); });
+        app.onMs.push_back([](HWND w, UINT m, WPARAM a, LPARAM b, LRESULT* o) -> bool {
+            if (m == WM_USER + 12) { slpW(w); *o = 0; return true; }
+            if (m == WM_USER + 13) { DestroyWindow(w); *o = 0; return true; }
+            if (m == Tr::WM_T) { if (b == WM_LBUTTONUP) togW(w); else if (b == WM_RBUTTONUP) tr.pop(w); *o = 0; return true; }
+            if (m == WM_HOTKEY && a == Tr::HK_W) { togW(w); *o = 0; return true; }
+            if (m == WM_COMMAND) {
+                UINT id = LOWORD(a);
+                if (id == Tr::ID_SH) togW(w);
+                else if (id == Tr::ID_TH) { app.cfg.theme = (app.cfg.theme + 1) % 4; InvalidateRect(w, 0, 0); }
+                else if (id == Tr::ID_EX) DestroyWindow(w);
+                *o = 0; return true;
+            }
+            if (m == WM_CLOSE || (m == WM_SIZE && a == SIZE_MINIMIZED)) { slpW(w); *o = 0; return true; }
+            if (m == WM_CHAR && a >= 32 && a <= 126) {
+                if (bar.buf.size() < 96) { bar.buf.push_back((char)a); bar.sug(); app.emit("key"); InvalidateRect(w, 0, 0); }
+                *o = 0; return true;
+            }
+            if (m == WM_KEYDOWN) {
+                bool ct = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (ct && a == 'Q') { DestroyWindow(w); *o = 0; return true; }
+                if (ct && a == 'T') { app.cfg.theme = (app.cfg.theme + 1) % 4; InvalidateRect(w, 0, 0); *o = 0; return true; }
+                if (a == VK_RETURN) { bar.go(); InvalidateRect(w, 0, 0); *o = 0; return true; }
+                if (a == VK_BACK && !bar.buf.empty()) { bar.buf.pop_back(); bar.sug(); InvalidateRect(w, 0, 0); *o = 0; return true; }
+                if (a == VK_TAB && !bar.gh.empty()) { bar.buf += bar.gh; bar.gh.clear(); InvalidateRect(w, 0, 0); *o = 0; return true; }
+                if (a == VK_UP && !bar.hi.empty()) {
+                    bar.hp = bar.hp < 0 ? (int)bar.hi.size() - 1 : std::max(0, bar.hp - 1);
+                    bar.buf = bar.hi[(size_t)bar.hp]; bar.sug(); InvalidateRect(w, 0, 0); *o = 0; return true;
+                }
+                if (a == VK_ESCAPE) {
+                    if (!bar.buf.empty()) { bar.buf.clear(); bar.gh.clear(); InvalidateRect(w, 0, 0); }
+                    else slpW(w);
+                    *o = 0; return true;
+                }
+                *o = 0; return true;
+            }
+            return false;
+        });
+    }
+};
+static C2 c2;
